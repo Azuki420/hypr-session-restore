@@ -91,7 +91,9 @@ Add to your Hyprland startup (e.g. `~/.config/hypr/hyprland/execs.lua`):
 hl.on("hyprland.start", function()
     -- ... your other autostarts ...
 
-    -- Session restore: reopen previous session's windows, then keep saving state
+    -- Session restore: reopen previous session's windows, then keep saving state.
+    -- Focuses workspace 1 (and 2, 3... on multi-monitor) by default on login.
+    -- Override per-monitor by passing: `restore 1,2` or `restore DP-1:1,DP-2:6`
     hl.exec_cmd("sleep 2 && ~/.config/hypr/scripts/hypr-session-restore restore")
     hl.exec_cmd("~/.config/hypr/scripts/hypr-session-restore daemon")
 end)
@@ -136,6 +138,7 @@ Everything lives at the top of the script:
 
 | Knob | Meaning |
 |---|---|
+| `DEFAULT_WORKSPACE` | workspace(s) to focus after restore on login (default `1`; on multiple monitors defaults to `1, 2, ...`). Accepts int, list (`[1, 2]`), mapping (`{"DP-1": 1, "DP-2": 2}`), or `"1,2"` |
 | `EXCLUDE_CLASSES` | window classes never saved/restored — add anything your autostart already launches (bars, tray bridges, scratchpad daemons) |
 | `EXCLUDE_PREFIXES` | window class prefixes never saved/restored (defaults to `("steam_app_",)` so Steam/Proton games aren't auto-launched on login) |
 | `CLASS_COMMANDS` | window class → relaunch command overrides for apps whose `/proc/<pid>/cmdline` is an internal helper (defaults to `{"steam": "steam"}`) |
@@ -145,9 +148,24 @@ Everything lives at the top of the script:
 
 Environment variables (no script editing needed):
 
+- `HYPR_SESSION_DEFAULT_WORKSPACE="1"` — default workspace(s) to focus on login (e.g. `1`, `1,2`, or `DP-1:1,DP-2:2`, default: `1`)
 - `HYPR_SESSION_EXCLUDE="class1,class2"` — extra excluded classes
 - `HYPR_SESSION_DIR` — state directory (default
   `$XDG_STATE_HOME/hypr-session-restore`)
+
+Set or view default workspace(s) via CLI:
+
+```sh
+hypr-session-restore default-workspace 1,2        # workspace 1 on monitor 0, workspace 2 on monitor 1
+hypr-session-restore default-workspace DP-1:1,DP-2:6  # explicit monitor-to-workspace mapping
+hypr-session-restore default-workspace            # view currently configured default workspace(s)
+```
+
+or via state directory directly:
+
+```sh
+echo "1,2" > ~/.local/state/hypr-session-restore/default_workspace
+```
 
 Kill switch — skip restore on next login without uninstalling anything:
 

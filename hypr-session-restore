@@ -1,20 +1,24 @@
 #!/usr/bin/env python3
 """hypr-session-restore — macOS-style "reopen windows on login" for Hyprland 0.55+.
 
-save    - snapshot all mapped windows (workspace, geometry, relaunch command)
-restore - relaunch every saved window silently on its original workspace
-daemon  - run `save` every SAVE_INTERVAL seconds as a safety net for
-          shutdowns that bypass your power menu (power button, crashes)
+save              - snapshot all mapped windows (workspace, geometry, relaunch command)
+restore [ws]      - relaunch every saved window silently on its original workspace
+                    and focus default workspace(s) (default: 1; on multi-monitor: 1, 2, ...)
+daemon            - run `save` every SAVE_INTERVAL seconds as a safety net for
+                    shutdowns that bypass your power menu (power button, crashes)
+default-workspace - view or set the default workspace(s) that appear at login
 
 State lives in $XDG_STATE_HOME/hypr-session-restore (override: $HYPR_SESSION_DIR).
-Disable restore entirely:  touch <state dir>/disabled
-Extra excluded classes:    HYPR_SESSION_EXCLUDE="class1,class2"
+Disable restore entirely:   touch <state dir>/disabled
+Extra excluded classes:     HYPR_SESSION_EXCLUDE="class1,class2"
+Default login workspace:    HYPR_SESSION_DEFAULT_WORKSPACE="1" (default: 1; multi-monitor: 1, 2, ...)
 
 Requires Hyprland >= 0.55 (Lua-era dispatcher syntax).
 """
 
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -26,6 +30,7 @@ STATE_DIR = os.environ.get("HYPR_SESSION_DIR") or os.path.join(
 )
 SESSION_FILE = os.path.join(STATE_DIR, "session.json")
 DISABLE_FLAG = os.path.join(STATE_DIR, "disabled")
+DEFAULT_WORKSPACE_FILE = os.path.join(STATE_DIR, "default_workspace")
 
 # Windows of these classes are never saved/restored. Add anything your
 # autostart already launches (bars, tray bridges, scratchpad daemons, ...)
@@ -64,6 +69,11 @@ TERMINALS = {
 TUI_PROGRAMS = {"yazi", "nvim", "vim", "btop", "htop", "ranger", "lf"}
 SHELLS = {"fish", "zsh", "bash", "sh", "nu"}
 
+# Default workspace focused on login (override via HYPR_SESSION_DEFAULT_WORKSPACE,
+# ~/.local/state/hypr-session-restore/default_workspace, or `restore <workspace>`).
+# On multiple monitors, an integer N assigns N to monitor 0, N+1 to monitor 1, etc.
+# Can also be set to a list [1, 2], mapping {"DP-1": 1, "DP-2": 6}, or "1,2".
+DEFAULT_WORKSPACE = {"DP-1": 1, "DP-2": 6}
 SAVE_INTERVAL = 60
 DAEMON_INITIAL_DELAY = 90
 SWEEP_TIMEOUT = 20
@@ -199,10 +209,43 @@ def save():
         })
         spawned_pids.add(pid)
 
+    active_ws = None
+    try:
+        active = hyprctl_json("activeworkspace")
+        if isinstance(active, dict):
+            wid = active.get("id")
+            wname = active.get("name")
+            active_ws = wid if (wname == str(wid)) else (wname or wid)
+    except Exception:
+        pass
+
+    saved_monitors = []
+    try:
+        mons = hyprctl_json("monitors")
+        if isinstance(mons, list):
+            for m in mons:
+                aws = m.get("activeWorkspace", {})
+                wid = aws.get("id")
+                wname = aws.get("name")
+                ws_val = wid if (wname == str(wid)) else (wname or wid)
+                saved_monitors.append({
+                    "id": m.get("id"),
+                    "name": m.get("name"),
+                    "focused": m.get("focused", False),
+                    "workspace": ws_val,
+                })
+    except Exception:
+        pass
+
     os.makedirs(STATE_DIR, exist_ok=True)
     tmp = SESSION_FILE + ".tmp"
     with open(tmp, "w") as f:
-        json.dump({"saved_at": time.time(), "windows": windows}, f, indent=2)
+        json.dump({
+            "saved_at": time.time(),
+            "active_workspace": active_ws,
+            "monitors": saved_monitors,
+            "windows": windows,
+        }, f, indent=2)
     os.replace(tmp, SESSION_FILE)
     return len(windows)
 
@@ -260,6 +303,210 @@ def fix_window(win, address):
         dispatch(f"hl.dsp.window.fullscreen({{ mode = '{mode}', action = 'set', window = {target} }})")
 
 
+def get_default_workspace(override=None):
+    if override is not None and str(override).strip():
+        return str(override).strip()
+    env_ws = os.environ.get("HYPR_SESSION_DEFAULT_WORKSPACE") or os.environ.get("HYPR_SESSION_DEFAULT_WORKSPACES")
+    if env_ws is not None and env_ws.strip():
+        return env_ws.strip()
+    if os.path.exists(DEFAULT_WORKSPACE_FILE):
+        try:
+            with open(DEFAULT_WORKSPACE_FILE) as f:
+                content = f.read().strip()
+                if content:
+                    return content
+        except OSError:
+            pass
+    return DEFAULT_WORKSPACE
+
+
+def get_monitors():
+    try:
+        mons = hyprctl_json("monitors")
+        if isinstance(mons, list) and mons:
+            return sorted(mons, key=lambda m: m.get("id", 0))
+    except Exception:
+        pass
+    return []
+
+
+def find_monitor_workspace(mapping, mon, idx):
+    if not isinstance(mapping, dict):
+        return None
+    mname = str(mon.get("name", ""))
+    mid = str(mon.get("id", idx))
+    for key in (mname, mon.get("name"), mid, mon.get("id")):
+        if key in mapping:
+            return mapping[key]
+    norm_mname = mname.lower().replace("-", "").replace("_", "")
+    for k, v in mapping.items():
+        sk = str(k).lower().replace("-", "").replace("_", "")
+        if sk == norm_mname or sk == mid:
+            return v
+    return None
+
+
+def resolve_target_workspaces(raw_config, monitors, session=None):
+    """Resolve target workspace for each monitor.
+
+    Returns (targets, focused_monitor_name), where targets is a list of (mon_dict, workspace).
+    """
+    if not monitors:
+        return [(None, raw_config if raw_config is not None else DEFAULT_WORKSPACE)], None
+
+    focused_mon = next((m.get("name") for m in monitors if m.get("focused")), monitors[0].get("name"))
+
+    if raw_config is None:
+        raw_config = get_default_workspace()
+
+    # "last" or "saved": restore workspaces from session.json
+    if str(raw_config).lower() in ("last", "saved"):
+        saved_mons = (session or {}).get("monitors", [])
+        saved_map = {}
+        saved_focused = None
+        for sm in saved_mons:
+            if sm.get("name"):
+                saved_map[str(sm["name"])] = sm.get("workspace")
+            if sm.get("id") is not None:
+                saved_map[str(sm["id"])] = sm.get("workspace")
+            if sm.get("focused"):
+                saved_focused = sm.get("name")
+
+        targets = []
+        for i, m in enumerate(monitors):
+            mname = str(m.get("name", ""))
+            mid = str(m.get("id", i))
+            ws = saved_map.get(mname, saved_map.get(mid))
+            if ws is None:
+                ws = (session or {}).get("active_workspace", 1 + i)
+            targets.append((m, ws))
+        return targets, (saved_focused or focused_mon)
+
+    # Dict mapping: {"DP-1": 1, "DP-2": 6} or {0: 1, 1: 6}
+    if isinstance(raw_config, dict):
+        targets = []
+        for i, m in enumerate(monitors):
+            ws = find_monitor_workspace(raw_config, m, i)
+            if ws is None:
+                ws = 1 + i
+            targets.append((m, ws))
+        return targets, focused_mon
+
+    # Sequence: [1, 6] or (1, 6)
+    if isinstance(raw_config, (list, tuple)):
+        targets = []
+        for i, m in enumerate(monitors):
+            if i < len(raw_config):
+                ws = raw_config[i]
+            else:
+                last = targets[-1][1] if targets else 0
+                ws = last + 1 if isinstance(last, int) else (1 + i)
+            targets.append((m, ws))
+        return targets, focused_mon
+
+    s = str(raw_config).strip().strip("'\"")
+    if not s or s.lower() in ("0", "none", "false", "off"):
+        return [(m, None) for m in monitors], focused_mon
+
+    # Key-value mapping in string: "DP-1:1,DP-2:6" or "DP-1=1 DP-2=6"
+    if ":" in s or "=" in s:
+        pairs = [p for p in re.split(r"[,;\s]+", s) if p]
+        mapping = {}
+        for p in pairs:
+            sep = ":" if ":" in p else "="
+            if sep in p:
+                k, v = p.split(sep, 1)
+                mapping[k.strip()] = v.strip()
+        targets = []
+        for i, m in enumerate(monitors):
+            ws = find_monitor_workspace(mapping, m, i)
+            if ws is None:
+                ws = 1 + i
+            targets.append((m, ws))
+        return targets, focused_mon
+
+    # Comma or whitespace-separated list: "1,6" or "1 6"
+    items = [item for item in re.split(r"[,;\s]+", s) if item]
+    if len(items) > 1:
+        targets = []
+        for i, m in enumerate(monitors):
+            if i < len(items):
+                ws = items[i]
+            else:
+                last = targets[-1][1] if targets else 0
+                try:
+                    ws = int(last) + 1
+                except (ValueError, TypeError):
+                    ws = 1 + i
+            targets.append((m, ws))
+        return targets, focused_mon
+
+    # Single value: "1" or "name:web"
+    single = items[0]
+    if single.isdigit():
+        base = int(single)
+        targets = [(m, base + i) for i, m in enumerate(monitors)]
+    else:
+        targets = [(m, single if i == 0 else 1 + i) for i, m in enumerate(monitors)]
+    return targets, focused_mon
+
+
+def focus_workspace(ws):
+    """Switch focus to the specified workspace."""
+    if ws is None:
+        return
+    ws_str = str(ws).strip().strip("'\"")
+    if not ws_str or ws_str.lower() in ("0", "none", "false", "off"):
+        return
+    if ws_str.isdigit():
+        dispatch(f"hl.dsp.focus({{ workspace = {int(ws_str)} }})")
+    else:
+        dispatch(f"hl.dsp.focus({{ workspace = {lua_str(ws_str)} }})")
+
+
+def apply_workspaces(targets, focused_monitor=None):
+    """Focus target workspace on each monitor, leaving focused_monitor focused."""
+    if not targets:
+        return
+
+    if len(targets) == 1 and not targets[0][0]:
+        focus_workspace(targets[0][1])
+        return
+
+    # Sort so the monitor that should remain focused is executed last
+    if focused_monitor:
+        sorted_targets = sorted(
+            targets,
+            key=lambda t: 1 if (t[0] and (t[0].get("name") == focused_monitor or str(t[0].get("id")) == str(focused_monitor))) else 0
+        )
+    else:
+        sorted_targets = sorted(
+            targets,
+            key=lambda t: 1 if (t[0] and t[0].get("id") == 0) else 0
+        )
+
+    for mon, ws in sorted_targets:
+        if ws is None:
+            continue
+        ws_str = str(ws).strip().strip("'\"")
+        if not ws_str or ws_str.lower() in ("0", "none", "false", "off"):
+            continue
+
+        mon_name = mon.get("name") if mon else None
+        if mon_name:
+            dispatch(f"hl.dsp.focus({{ monitor = {lua_str(mon_name)} }})")
+
+        if ws_str.isdigit():
+            ws_expr = int(ws_str)
+        else:
+            ws_expr = lua_str(ws_str)
+
+        if mon_name:
+            dispatch(f"hl.dsp.focus({{ workspace = {ws_expr}, on_current_monitor = true }})")
+        else:
+            dispatch(f"hl.dsp.focus({{ workspace = {ws_expr} }})")
+
+
 def current_clients():
     return {
         c["address"]: c
@@ -268,21 +515,29 @@ def current_clients():
     }
 
 
-def restore():
+def restore(workspace=None):
     if os.path.exists(DISABLE_FLAG):
         return
-    try:
-        with open(SESSION_FILE) as f:
-            session = json.load(f)
-    except (OSError, ValueError):
-        return
-    windows = [w for w in session.get("windows", []) if not is_excluded(w.get("class", ""))]
-    if not windows:
-        return
+
+    raw_ws = get_default_workspace(workspace)
 
     initial = current_clients()
     if len(initial) > 3:
         print("hypr-session-restore: session already populated, aborting", file=sys.stderr)
+        return
+
+    try:
+        with open(SESSION_FILE) as f:
+            session = json.load(f)
+    except (OSError, ValueError):
+        session = {}
+
+    mons = get_monitors()
+    targets, focused_mon = resolve_target_workspaces(raw_ws, mons, session)
+    apply_workspaces(targets, focused_mon)
+
+    windows = [w for w in session.get("windows", []) if not is_excluded(w.get("class", ""))]
+    if not windows:
         return
 
     # tiled windows first (left-to-right, top-to-bottom approximates the old
@@ -334,6 +589,8 @@ def restore():
             if misplaced or geometry_off or match.get("fullscreen", 0) or match["pinned"]:
                 fix_window(match, addr)
 
+    apply_workspaces(targets, focused_mon)
+
 
 def daemon():
     time.sleep(DAEMON_INITIAL_DELAY)
@@ -347,13 +604,41 @@ def daemon():
 
 def main():
     action = sys.argv[1] if len(sys.argv) > 1 else ""
-    if action == "save":
+    if action in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        sys.exit(0)
+    elif action == "save":
         n = save()
         print(f"saved {n} windows to {SESSION_FILE}")
     elif action == "restore":
-        restore()
+        ws = None
+        args = sys.argv[2:]
+        if args:
+            if args[0] in ("-h", "--help"):
+                print(f"Usage: {sys.argv[0]} restore [workspace(s)]")
+                sys.exit(0)
+            elif args[0] in ("-w", "--workspace", "--workspaces") and len(args) > 1:
+                ws = ",".join(args[1:])
+            elif args[0].startswith("--workspace=") or args[0].startswith("--workspaces="):
+                ws = args[0].split("=", 1)[1]
+            elif not args[0].startswith("-"):
+                ws = ",".join(args)
+            else:
+                print(f"Usage: {sys.argv[0]} restore [workspace(s)]", file=sys.stderr)
+                sys.exit(1)
+        restore(ws)
     elif action == "daemon":
         daemon()
+    elif action in ("default-workspace", "default-workspaces"):
+        if len(sys.argv) > 2:
+            new_ws = ",".join(sys.argv[2:]).strip()
+            os.makedirs(STATE_DIR, exist_ok=True)
+            with open(DEFAULT_WORKSPACE_FILE, "w") as f:
+                f.write(new_ws + "\n")
+            print(f"default workspace set to {new_ws}")
+        else:
+            current = get_default_workspace()
+            print(f"default workspace: {current}")
     else:
         print(__doc__.strip(), file=sys.stderr)
         sys.exit(1)
