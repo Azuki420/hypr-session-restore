@@ -20,6 +20,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -129,6 +130,81 @@ def proc_children(pid):
     return pids
 
 
+def proc_environ(pid):
+    try:
+        with open(f"/proc/{pid}/environ", "rb") as f:
+            parts = f.read().split(b"\0")
+        env = {}
+        for p in parts:
+            if b"=" in p:
+                k, v = p.split(b"=", 1)
+                env[k.decode("utf-8", "replace")] = v.decode("utf-8", "replace")
+        return env
+    except OSError:
+        return {}
+
+
+def proc_exe(pid):
+    try:
+        return os.readlink(f"/proc/{pid}/exe")
+    except OSError:
+        return None
+
+
+def proc_parent(pid):
+    try:
+        with open(f"/proc/{pid}/status") as f:
+            for line in f:
+                if line.startswith("PPid:"):
+                    return int(line.split()[1])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def get_appimage(pid):
+    """Detect if a process runs from an AppImage and return the path to the .AppImage file."""
+    env = proc_environ(pid)
+    appimage = env.get("APPIMAGE")
+
+    # If APPIMAGE wasn't in this process environment, check ancestors if exe is in an AppImage mount
+    if not appimage:
+        exe = proc_exe(pid)
+        if exe and "/.mount_" in exe:
+            cur = proc_parent(pid)
+            depth = 0
+            while cur and cur > 1 and depth < 5:
+                penv = proc_environ(cur)
+                if penv.get("APPIMAGE"):
+                    appimage = penv.get("APPIMAGE")
+                    env = penv
+                    break
+                cur = proc_parent(cur)
+                depth += 1
+
+    if not appimage:
+        return None
+
+    # AppImage runtime may resolve symlinks (e.g. /mnt/tower/... vs /home/...).
+    # If ARGV0 is an absolute path pointing to the same file, prefer ARGV0 as the
+    # more user-facing path.
+    argv0 = env.get("ARGV0")
+    if argv0:
+        expanded = os.path.expanduser(argv0)
+        if os.path.isabs(expanded) and os.path.isfile(expanded):
+            try:
+                if os.path.samefile(expanded, appimage):
+                    return expanded
+            except OSError:
+                pass
+            if expanded.lower().endswith((".appimage", ".image")):
+                return expanded
+
+    if os.path.isfile(appimage):
+        return appimage
+
+    return None
+
+
 def find_descendant(pid, names, max_depth=5):
     """BFS the process tree under pid for a comm in `names`."""
     queue = [(c, 1) for c in proc_children(pid)]
@@ -167,6 +243,17 @@ def relaunch_command(client):
         cwd = (proc_cwd(sh) if sh else None) or proc_cwd(pid) or os.path.expanduser("~")
         return shlex.join([binary, cwd_flag, cwd])
 
+    # AppImage detection: running binaries inside an AppImage have temporary mount
+    # paths (e.g. /tmp/.mount_xxxx/usr/bin/...) or unresolvable internal names.
+    # Relaunch the .AppImage executable itself.
+    appimage = get_appimage(pid)
+    if appimage:
+        argv = proc_cmdline(pid) or []
+        if len(argv) == 1 and " " in argv[0]:
+            argv = shlex.split(argv[0])
+        args = argv[1:] if argv else []
+        return shlex.join([appimage] + args)
+
     argv = proc_cmdline(pid)
     if not argv:
         return None
@@ -175,6 +262,10 @@ def relaunch_command(client):
     # back apart before re-joining, or shlex.join quotes it as one bogus path
     if len(argv) == 1 and " " in argv[0]:
         argv = shlex.split(argv[0])
+    if argv and not os.path.isabs(argv[0]) and not shutil.which(argv[0]):
+        exe = proc_exe(pid)
+        if exe and os.path.isabs(exe) and os.path.isfile(exe) and not exe.startswith("/tmp/.mount_"):
+            argv[0] = exe
     return shlex.join(argv)
 
 
@@ -515,6 +606,91 @@ def current_clients():
     }
 
 
+def parse_desktop_exec(desktop_path):
+    try:
+        with open(desktop_path, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if line.startswith("Exec="):
+                    val = line[5:].strip()
+                    cleaned = re.sub(r"%[a-zA-Z]", "", val).strip()
+                    parts = shlex.split(cleaned)
+                    if parts and (shutil.which(parts[0]) or (os.path.isabs(parts[0]) and os.path.isfile(parts[0]))):
+                        return shlex.join(parts)
+    except OSError:
+        pass
+    return None
+
+
+def resolve_command(win):
+    """Resolve the relaunch command, falling back to matching AppImages or .desktop files if needed."""
+    cmd = CLASS_COMMANDS.get(win.get("class", ""), win.get("cmd", ""))
+    if not cmd:
+        return ""
+    try:
+        parts = shlex.split(cmd)
+    except ValueError:
+        parts = cmd.split()
+    if not parts:
+        return cmd
+
+    bin_name = parts[0]
+    if (os.path.isabs(bin_name) and os.path.isfile(bin_name)) or shutil.which(bin_name):
+        return cmd
+
+    cls = win.get("class", "")
+    candidates = [bin_name]
+    if cls and cls.lower() != bin_name.lower():
+        candidates.append(cls)
+
+    # 1. Search common AppImage directories (~/Downloads, ~/Applications, ~/.local/bin, /opt)
+    search_dirs = [
+        os.path.expanduser("~/Downloads"),
+        os.path.expanduser("~/Applications"),
+        os.path.expanduser("~/.local/bin"),
+        "/opt",
+    ]
+    for c in candidates:
+        norm_name = re.sub(r"[-_.]+", "", c.lower())
+        for d in search_dirs:
+            if not os.path.isdir(d):
+                continue
+            try:
+                for entry in sorted(os.listdir(d)):
+                    if entry.lower().endswith((".appimage", ".image")):
+                        norm_entry = re.sub(r"[-_.]+", "", entry.lower())
+                        if norm_name in norm_entry:
+                            appimage_path = os.path.join(d, entry)
+                            if os.path.isfile(appimage_path) and os.access(appimage_path, os.X_OK):
+                                return shlex.join([appimage_path] + parts[1:])
+            except OSError:
+                pass
+
+    # 2. Search desktop files in ~/.local/share/applications and /usr/share/applications
+    desktop_dirs = [
+        os.path.expanduser("~/.local/share/applications"),
+        "/usr/local/share/applications",
+        "/usr/share/applications",
+    ]
+    for d in desktop_dirs:
+        if not os.path.isdir(d):
+            continue
+        try:
+            for root, _, files in os.walk(d):
+                for f in files:
+                    if not f.endswith(".desktop"):
+                        continue
+                    for c in candidates:
+                        if c.lower() in f.lower():
+                            dpath = os.path.join(root, f)
+                            dcmd = parse_desktop_exec(dpath)
+                            if dcmd:
+                                return dcmd
+        except OSError:
+            pass
+
+    return cmd
+
+
 def restore(workspace=None):
     if os.path.exists(DISABLE_FLAG):
         return
@@ -556,7 +732,9 @@ def restore(workspace=None):
         win = windows[i]
         if not win["spawn"]:
             continue
-        cmd = CLASS_COMMANDS.get(win.get("class", ""), win["cmd"])
+        cmd = resolve_command(win)
+        if not cmd:
+            continue
         dispatch(f"hl.dsp.exec_cmd({lua_long_str(cmd)}, {exec_rules(win)})")
         time.sleep(SPAWN_STAGGER)
 

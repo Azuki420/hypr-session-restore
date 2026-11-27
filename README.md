@@ -42,6 +42,10 @@ walks the terminal's process tree instead:
 Supported terminals: **kitty**, **foot**, **alacritty** (trivial to extend —
 see `TERMINALS` at the top of the script).
 
+### AppImages just work
+
+Running AppImages are automatically detected via their `/proc/<pid>/environ` (resolving their real `.AppImage` binary rather than ephemeral `/tmp/.mount_*` paths or internal wrapper names). On login, `restore` relaunches them directly from their AppImage file, with automatic fallback resolution to common paths (`~/Downloads`, `~/Applications`, desktop entries) if needed.
+
 ### Apps restore their own state
 
 The script reopens windows; content restoration rides on each app's own
